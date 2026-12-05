@@ -806,14 +806,26 @@ struct llama_moe_cache::impl {
             try {
                 d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             } catch (const std::runtime_error &) {
+                // alloc_buf reports a failed allocation with std::runtime_error, other exceptions are not allocation failures and are not retried
                 const size_t bank_max = max_bank(groups, d.buft, (int32_t) id);
                 const size_t max_size = ggml_backend_buft_get_max_size(d.buft);
                 // below the backend's maximum allocation size, the failure is not caused by an oversized bank
                 if (bank_max < max_size) {
                     throw;
                 }
+                // the banks were already split under a limit that could be allocated, the device is out of memory
+                if (bank_limit[id] != 0) {
+                    throw;
+                }
+                // the device does not have enough free memory for the whole cache, smaller banks would not fit either
+                size_t free  = 0;
+                size_t total = 0;
+                ggml_backend_dev_memory(ggml_backend_buft_get_device(d.buft), &free, &total);
+                if (total > 0 && free < d.buf_size) {
+                    throw;
+                }
                 const size_t limit = probe_alloc_limit(d.buft, bank_max);
-                if (limit == 0) {
+                if (limit == 0 || limit >= bank_max) {
                     throw;
                 }
                 bank_limit[id] = limit + 1; // banks must be smaller than the limit
@@ -1146,6 +1158,7 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
     // the banks of a device that fails to allocate them are split and the cache is rebuilt
     std::vector<size_t> bank_limit;
     do {
+        pimpl.reset();
         pimpl.reset(new impl(model, no_alloc, backends, bufts, size, cpu_share, bank_limit));
     } while (pimpl->retry);
 }
