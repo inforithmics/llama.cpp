@@ -819,19 +819,22 @@ struct llama_moe_cache::impl {
 
         const size_t max_size  = ggml_backend_buft_get_max_size(buft);
         const size_t alignment = ggml_backend_buft_get_alignment(buft);
-        size_t ok = max_size;
-        // the sizes just under the following GiB boundaries are tried until an allocation fails or limit_size is reached
-        const size_t gib = (size_t) 1 << 30;
-        for (size_t next = (ok/gib + 1)*gib - alignment; next < limit_size; next += gib) {
-            if (next <= ok) {
+        // the sizes just under the GiB boundaries from 4 GiB down to max_size are tried until an allocation succeeds
+        // (e.g. with max_size = 1 GiB: 4, 3 and 2 GiB), sizes not below limit_size are skipped
+        const uint64_t gib = (uint64_t) 1 << 30;
+        for (uint64_t n_gib = 4; n_gib >= 1; --n_gib) {
+            const uint64_t size = n_gib*gib - alignment;
+            if (size > SIZE_MAX || size >= limit_size) {
                 continue;
             }
-            if (!probe(next)) {
+            if (size <= max_size) {
                 break;
             }
-            ok = next;
+            if (probe((size_t) size)) {
+                return (size_t) size;
+            }
         }
-        return ok;
+        return max_size;
     }
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
