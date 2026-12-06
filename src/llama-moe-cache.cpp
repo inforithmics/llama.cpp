@@ -914,9 +914,10 @@ struct llama_moe_cache::impl {
                 p.id  = g.id;
                 p.ref = g.ref;
                 p.scale_rows = g.scale_rows;
-                p.n_scalar = g.n_scalar;
                 const int32_t l0 = layer_bounds(i);
                 const int32_t l1 = layer_bounds(i + 1);
+                // cumulative bounds: the parts sum to the per-tensor scales of the whole group
+                p.n_scalar = g.n_scalar*l1/n_layers - g.n_scalar*l0/n_layers;
                 const int32_t s0 = slot_bounds(n_slots, l0);
                 const int32_t s1 = slot_bounds(n_slots, l1);
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
