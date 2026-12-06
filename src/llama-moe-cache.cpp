@@ -805,9 +805,8 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    // the largest single allocation of the device after a bank of bank_max bytes failed, the max size of the backend may be below the limit of the driver
-    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): bank_max is halved until an allocation succeeds, then the sizes just under the next GiBs are tried until one fails
-    // returns 0 if an allocation within the max size of the backend fails, the device is out of memory
+    // the largest single allocation of the device that is less than limit_size
+    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
     static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
         auto probe = [&](size_t size) {
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
