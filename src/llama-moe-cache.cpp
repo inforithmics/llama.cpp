@@ -835,7 +835,7 @@ struct llama_moe_cache::impl {
     }
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
-    // contiguous layers with proportionally split slots, each with its own LRU
+    // contiguous layers with slots proportional to the layers of each group, each with its own LRU
     // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
     // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
     // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
@@ -865,24 +865,40 @@ struct llama_moe_cache::impl {
                 slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > (size_t) n_zero + 1 ? ref_slots_max - n_zero - 1 : 0);
             }
             // groups needed so that every bank fits into one allocation
-            const int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
+            int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
             if (k < 2) {
                 if (slots_max == 0) {
                     throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
                 }
                 continue;
             }
-            if (k > (int32_t) g.layers.size()) {
+            const int32_t n_layers = (int32_t) g.layers.size();
+            if (k > n_layers) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
             }
+            // the layers are split into k contiguous ranges, the slots proportionally to the layers of each range,
+            // so every group caches the same fraction of its experts
             // every extra group has its own zero and sentinel slots: take them from the cached slots to stay within the budget
-            const int32_t n_slots = g.n_slots - (k - 1)*(n_zero + 1);
+            auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/k); };
+            auto slot_bounds  = [&](int32_t n_slots, int32_t l) { return (int32_t) ((int64_t) n_slots*l/n_layers); };
+            auto max_part_slots = [&](int32_t n_slots) {
+                int32_t res = 0;
+                for (int32_t i = 0; i < k; ++i) {
+                    res = std::max(res, slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i)));
+                }
+                return res;
+            };
+            // with uneven layer ranges the biggest range may still not fit: use more groups (with k == n_layers every range is one layer and fits)
+            int32_t n_slots = g.n_slots - (k - 1)*(n_zero + 1);
+            while (k < n_layers && max_part_slots(n_slots) > slots_max) {
+                k++;
+                n_slots = g.n_slots - (k - 1)*(n_zero + 1);
+            }
             if (n_slots < k*n_expert_used) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
             }
             LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
-            const int32_t n_layers = (int32_t) g.layers.size();
             std::vector<group> parts;
             for (int32_t i = 0; i < k; ++i) {
                 group & p = parts.emplace_back();
@@ -890,10 +906,10 @@ struct llama_moe_cache::impl {
                 p.ref = g.ref;
                 p.scale_rows = g.scale_rows;
                 p.n_scalar = g.n_scalar;
-                const int32_t l0 = (int32_t) ((int64_t) n_layers*i/k);
-                const int32_t l1 = (int32_t) ((int64_t) n_layers*(i + 1)/k);
-                const int32_t s0 = (int32_t) ((int64_t) n_slots*i/k);
-                const int32_t s1 = (int32_t) ((int64_t) n_slots*(i + 1)/k);
+                const int32_t l0 = layer_bounds(i);
+                const int32_t l1 = layer_bounds(i + 1);
+                const int32_t s0 = slot_bounds(n_slots, l0);
+                const int32_t s1 = slot_bounds(n_slots, l1);
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
                 p.n_slots = s1 - s0;
                 p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
