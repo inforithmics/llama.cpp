@@ -836,6 +836,7 @@ struct llama_moe_cache::impl {
 
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with proportionally split slots, each with its own LRU
+    // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
     // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
     // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
     static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
@@ -874,13 +875,14 @@ struct llama_moe_cache::impl {
             if (k > (int32_t) g.layers.size()) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
             }
-            if (k > g.n_slots/n_expert_used) {
+            // every extra group has its own zero and sentinel slots: take them from the cached slots to stay within the budget
+            const int32_t n_slots = g.n_slots - (k - 1)*(n_zero + 1);
+            if (n_slots < k*n_expert_used) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
             }
             LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
             const int32_t n_layers = (int32_t) g.layers.size();
-            const int32_t n_slots  = g.n_slots;
             std::vector<group> parts;
             for (int32_t i = 0; i < k; ++i) {
                 group & p = parts.emplace_back();
