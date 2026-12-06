@@ -402,7 +402,6 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
-    bool retry = false; // construction must be retried with a lower bank limit
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -412,32 +411,9 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    // the largest allocated bank of device id, including the scale banks and the alignment
-    static size_t max_bank(const std::vector<group> & groups, ggml_backend_buffer_type_t buft, int32_t id) {
-        const size_t alignment = ggml_backend_buft_get_alignment(buft);
-        size_t res = 0;
-        for (const group & g : groups) {
-            if (g.id != id) {
-                continue;
-            }
-            for (const ggml_tensor * bank : g.banks) {
-                res = std::max(res, GGML_PAD(ggml_backend_buft_get_alloc_size(buft, bank), alignment));
-            }
-            for (const llama_moe_cache_scales & scales : g.scale_banks) {
-                for (const ggml_tensor * bank : scales) {
-                    if (bank != nullptr) {
-                        res = std::max(res, GGML_PAD(ggml_backend_buft_get_alloc_size(buft, bank), alignment));
-                    }
-                }
-            }
-        }
-        return res;
-    }
-
-    // the largest single allocation of the device after a bank of bank_max bytes failed, the max size of the backend may be below the limit of the driver
-    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): bank_max is halved until an allocation succeeds, then the sizes just under the next GiBs are tried until one fails
-    // returns 0 if an allocation within the max size of the backend fails, the device is out of memory
-    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t bank_max) {
+    // the largest single allocation of the device that is less than limit_size
+    // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
+    static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
         auto probe = [&](size_t size) {
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
             if (buf == nullptr) {
@@ -449,23 +425,10 @@ struct llama_moe_cache::impl {
 
         const size_t max_size  = ggml_backend_buft_get_max_size(buft);
         const size_t alignment = ggml_backend_buft_get_alignment(buft);
-        size_t ok = 0;
-        for (size_t size = bank_max/2; size > 0; size /= 2) {
-            if (probe(size)) {
-                ok = size;
-                break;
-            }
-            if (size < max_size) {
-                return 0;
-            }
-        }
-        if (ok == 0) {
-            return 0;
-        }
-
-        // the sizes just under the following GiB boundaries are tried until an allocation fails or bank_max is reached
+        size_t ok = max_size;
+        // the sizes just under the following GiB boundaries are tried until an allocation fails or limit_size is reached
         const size_t gib = (size_t) 1 << 30;
-        for (size_t next = (ok/gib + 1)*gib - alignment; next < bank_max; next += gib) {
+        for (size_t next = (ok/gib + 1)*gib - alignment; next < limit_size; next += gib) {
             if (next <= ok) {
                 continue;
             }
@@ -477,47 +440,53 @@ struct llama_moe_cache::impl {
         return ok;
     }
 
-    // splits groups into contiguous layers with proportionally split slots, each with its own LRU
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, const std::vector<size_t> & bank_limit, int32_t n_zero, int32_t n_expert_used) {
+    // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
+    // contiguous layers with proportionally split slots, each with its own LRU
+    // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, size_t cache_size) {
+        std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
-            if (g.n_slots == 0 || bank_limit[g.id] == 0) {
+            if (g.n_slots == 0) {
                 continue;
             }
-            // the largest bank of the group with n_slots slots, including the n_zero + 1 extra slots, the scale banks and the alignment
-            const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
-            auto bank_max = [&](int32_t n_slots) {
-                size_t res = 0;
-                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                    res = std::max(res, GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment));
-                    for (int64_t rows : g.scale_rows[ip]) {
-                        if (rows > 0) {
-                            res = std::max(res, GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment));
-                        }
-                    }
-                }
-                return res;
-            };
-            int32_t k = 1;
-            while (k <= (int32_t) g.layers.size() && bank_max((int32_t) (((int64_t) g.n_slots + k - 1)/k)) >= bank_limit[g.id]) {
-                k++;
-            }
-            if (k < 2) {
+            size_t max_bank_bytes = ggml_backend_buft_get_max_size(devices[g.id].buft);
+            if (max_bank_bytes == SIZE_MAX) {
                 continue;
             }
+            if (alloc_limit[g.id] == SIZE_MAX) {
+                alloc_limit[g.id] = probe_alloc_limit(devices[g.id].buft, cache_size);
+                LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
+                ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
+            }
+            max_bank_bytes = alloc_limit[g.id];
             const char * dev_name = ggml_backend_dev_name(ggml_backend_buft_get_device(devices[g.id].buft));
+            // slots that fit in one allocation, including the zero and sentinel slots
+            const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
+            int32_t slots_max = g.n_slots;
+            for (const ggml_tensor * t : g.ref) {
+                const size_t ref_slots_max = max_bank_bytes > alignment ? (max_bank_bytes - alignment)/t->nb[2] : 0;
+                slots_max = (int32_t) std::min<size_t>(slots_max, ref_slots_max > (size_t) n_zero + 1 ? ref_slots_max - n_zero - 1 : 0);
+            }
+            // groups needed so that every bank fits into one allocation
+            const int32_t k = slots_max > 0 ? (g.n_slots + slots_max - 1)/slots_max : 1;
+            if (k < 2) {
+                if (slots_max == 0) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
+                }
+                continue;
+            }
             if (k > (int32_t) g.layers.size()) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
             }
             if (k > g.n_slots/n_expert_used) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
             }
-            LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups\n", __func__,
-                ggml_type_name(g.ref.back()->type), g.layers.size(), k);
+            LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
+                ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
             const int32_t n_layers = (int32_t) g.layers.size();
             const int32_t n_slots  = g.n_slots;
             std::vector<group> parts;
-            parts.reserve(k);
             for (int32_t i = 0; i < k; ++i) {
                 group & p = parts.emplace_back();
                 p.id  = g.id;
@@ -538,8 +507,7 @@ struct llama_moe_cache::impl {
         }
     }
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            std::vector<size_t> & bank_limit) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -552,7 +520,6 @@ struct llama_moe_cache::impl {
         if (devices.empty()) {
             throw std::runtime_error("MoE cache requires a GPU backend");
         }
-        bank_limit.resize(devices.size(), 0);
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
@@ -679,8 +646,8 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // split banks that may be too large for a single allocation after an allocation failure
-        split_groups(groups, devices, bank_limit, n_zero, n_expert_used);
+        // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
+        split_groups(groups, devices, n_expert_used, n_zero, size);
 
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -798,42 +765,11 @@ struct llama_moe_cache::impl {
         }
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
-        for (size_t id = 0; id < devices.size(); ++id) {
-            device & d = devices[id];
+        for (device & d : devices) {
             if (!d.ctx) {
                 continue;
             }
-            try {
-                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
-            } catch (const std::runtime_error &) {
-                // alloc_buf reports a failed allocation with std::runtime_error, other exceptions are not allocation failures and are not retried
-                const size_t bank_max = max_bank(groups, d.buft, (int32_t) id);
-                const size_t max_size = ggml_backend_buft_get_max_size(d.buft);
-                // below the backend's maximum allocation size, the failure is not caused by an oversized bank
-                if (bank_max < max_size) {
-                    throw;
-                }
-                // the banks were already split under a limit that could be allocated, the device is out of memory
-                if (bank_limit[id] != 0) {
-                    throw;
-                }
-                // the device does not have enough free memory for the whole cache, smaller banks would not fit either
-                size_t free  = 0;
-                size_t total = 0;
-                ggml_backend_dev_memory(ggml_backend_buft_get_device(d.buft), &free, &total);
-                if (total > 0 && free < d.buf_size) {
-                    throw;
-                }
-                const size_t limit = probe_alloc_limit(d.buft, bank_max);
-                if (limit == 0 || limit >= bank_max) {
-                    throw;
-                }
-                bank_limit[id] = limit + 1; // banks must be smaller than the limit
-                LLAMA_LOG_WARN("%s: %s: failed to allocate the MoE cache, retrying with banks of up to %zu bytes\n", __func__,
-                               ggml_backend_buft_name(d.buft), limit);
-                retry = true;
-                return;
-            }
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             if (!no_alloc) {
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
@@ -1154,13 +1090,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) {
-    // the banks of a device that fails to allocate them are split and the cache is rebuilt
-    std::vector<size_t> bank_limit;
-    do {
-        pimpl.reset();
-        pimpl.reset(new impl(model, no_alloc, backends, bufts, size, cpu_share, bank_limit));
-    } while (pimpl->retry);
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
