@@ -805,6 +805,9 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // largest single allocation per device, SIZE_MAX until probed
+    std::vector<size_t> alloc_limit;
+
     // the largest single allocation of the device that is less than limit_size
     // (Vulkan reports 1 GiB, drivers allow 2 or 4 GiB): This tries to find out the real supported allocation size
     static size_t probe_alloc_limit(ggml_backend_buffer_type_t buft, size_t limit_size) {
@@ -842,8 +845,9 @@ struct llama_moe_cache::impl {
     // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
     // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
     // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
-        std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
+    // alloc_limit caches the largest single allocation per device, SIZE_MAX until probed
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, std::vector<size_t> & alloc_limit, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
+        alloc_limit.resize(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) {
@@ -1065,7 +1069,7 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used, n_zero, no_alloc, size);
+        split_groups(groups, devices, alloc_limit, n_expert_used, n_zero, no_alloc, size);
 
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
