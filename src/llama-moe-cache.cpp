@@ -1049,13 +1049,6 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
-        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
-                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
-            }
-            write_trace_header(split_sum);
-        }
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
@@ -1071,6 +1064,14 @@ struct llama_moe_cache::impl {
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
         split_groups(groups, devices, alloc_limit, n_expert_used, n_zero, no_alloc, size);
 
+        // the trace records the groups after the split
+        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
+            trace = fopen(path, "wb");
+            if (trace == nullptr) {
+                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
+            }
+            write_trace_header(split_sum);
+        }
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
             if (g.n_slots < n_expert_used) {
