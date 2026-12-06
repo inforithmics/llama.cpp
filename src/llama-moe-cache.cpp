@@ -854,6 +854,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (alloc_limit[g.id] == SIZE_MAX) {
+                // TODO: replace probe_alloc_limit with ggml_backend_buft_get_max_alloc_size needs ggml interface change
+                //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
                 alloc_limit[g.id] = no_alloc ? max_bank_bytes : probe_alloc_limit(devices[g.id].buft, cache_size);
                 LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
