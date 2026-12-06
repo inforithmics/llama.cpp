@@ -837,7 +837,8 @@ struct llama_moe_cache::impl {
     // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
     // contiguous layers with proportionally split slots, each with its own LRU
     // cache_size is the MoE cache size in bytes, the probe does not try allocations beyond it
-    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, size_t cache_size) {
+    // with no_alloc the probe is skipped (no device memory is allocated), the max size reported by the buffer type is used
+    static void split_groups(std::vector<group> & groups, const std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc, size_t cache_size) {
         std::vector<size_t> alloc_limit(devices.size(), SIZE_MAX);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -849,7 +850,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (alloc_limit[g.id] == SIZE_MAX) {
-                alloc_limit[g.id] = probe_alloc_limit(devices[g.id].buft, cache_size);
+                alloc_limit[g.id] = no_alloc ? max_bank_bytes : probe_alloc_limit(devices[g.id].buft, cache_size);
                 LLAMA_LOG_INFO("%s: %s: max probe allocation size %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), alloc_limit[g.id]/1024.0/1024.0);
             }
@@ -1041,7 +1042,7 @@ struct llama_moe_cache::impl {
         }
 
         // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
-        split_groups(groups, devices, n_expert_used, n_zero, size);
+        split_groups(groups, devices, n_expert_used, n_zero, no_alloc, size);
 
         for (group & g : groups) {
             const int32_t n_expert  = g.ref[0]->ne[2];
