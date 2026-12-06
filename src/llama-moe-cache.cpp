@@ -903,8 +903,22 @@ struct llama_moe_cache::impl {
                 k++;
                 n_slots = g.n_slots - (k - 1)*(n_zero + 1);
             }
-            if (n_slots < k*n_expert_used) {
+            if (n_slots < k*n_expert_used || slots_max < n_expert_used) {
                 throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
+            }
+            std::vector<int32_t> part_slots(k);
+            for (int32_t i = 0; i < k; ++i) {
+                part_slots[i] = slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i));
+            }
+            // with uneven layer ranges a part can get less slots than the experts of one token and would not be cached:
+            // move the missing slots from the biggest parts, they keep at least n_expert_used since the total is at least k*n_expert_used
+            for (int32_t i = 0; i < k; ++i) {
+                while (part_slots[i] < n_expert_used) {
+                    const auto it_max = std::max_element(part_slots.begin(), part_slots.end());
+                    GGML_ASSERT(*it_max > n_expert_used);
+                    (*it_max)--;
+                    part_slots[i]++;
+                }
             }
             LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank below %.2f MiB\n", __func__,
                 ggml_type_name(g.ref.back()->type), g.layers.size(), k, max_bank_bytes/1024.0/1024.0);
@@ -918,10 +932,8 @@ struct llama_moe_cache::impl {
                 const int32_t l1 = layer_bounds(i + 1);
                 // cumulative bounds: the parts sum to the per-tensor scales of the whole group
                 p.n_scalar = g.n_scalar*l1/n_layers - g.n_scalar*l0/n_layers;
-                const int32_t s0 = slot_bounds(n_slots, l0);
-                const int32_t s1 = slot_bounds(n_slots, l1);
                 p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
-                p.n_slots = s1 - s0;
+                p.n_slots = part_slots[i];
                 p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
             }
             g = std::move(parts[0]);
