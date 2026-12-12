@@ -1,16 +1,12 @@
 #include "ggml-vulkan-common.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
-
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
+#include <string>
 
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
@@ -285,25 +281,55 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
-static size_t ggml_vk_system_memory_size() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status = {};
-    status.dwLength = sizeof(status);
-    return GlobalMemoryStatusEx(&status) ? (size_t) status.ullTotalPhys : 0;
+// size of the system memory the amdgpu kernel driver lets the GPU map (GTT), 0 if unknown
+static size_t ggml_vk_gpu_mappable_memory_size(const vk_device & device) {
+#ifdef __linux__
+    if (device->vendor_id != VK_VENDOR_ID_AMD) {
+        return 0;
+    }
+
+    bool has_pci_bus_info = false;
+    for (const auto & ext : device->physical_device.enumerateDeviceExtensionProperties()) {
+        if (strcmp(ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) {
+            has_pci_bus_info = true;
+            break;
+        }
+    }
+    if (!has_pci_bus_info) {
+        return 0;
+    }
+
+    vk::PhysicalDeviceProperties2 props = {};
+    vk::PhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info = {};
+    props.pNext = &pci_bus_info;
+    device->physical_device.getProperties2(&props);
+
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/mem_info_gtt_total",
+        pci_bus_info.pciDomain, pci_bus_info.pciBus, pci_bus_info.pciDevice, (unsigned) (pci_bus_info.pciFunction & 7));
+
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) {
+        return 0;
+    }
+    unsigned long long size = 0;
+    const bool ok = fscanf(f, "%llu", &size) == 1;
+    fclose(f);
+    return ok ? (size_t) size : 0;
 #else
-    const long pages     = sysconf(_SC_PHYS_PAGES);
-    const long page_size = sysconf(_SC_PAGE_SIZE);
-    return pages > 0 && page_size > 0 ? (size_t) pages * (size_t) page_size : 0;
+    GGML_UNUSED(device);
+    return 0;
 #endif
 }
 
-// the GPU can map only part of the RAM (half by default), pinning more makes the command submission fail
-static bool ggml_vk_host_malloc_exceeds_limit(size_t size) {
-    const size_t ram = ggml_vk_system_memory_size();
-    if (ram == 0) {
+// pinning more than the GPU can map makes the command submission fail
+static bool ggml_vk_host_malloc_exceeds_limit(const vk_device & device, size_t size) {
+    static const size_t mappable = ggml_vk_gpu_mappable_memory_size(device);
+    if (mappable == 0) {
         return false;
     }
-    const size_t limit = ram / 8 * 3;
+    // keep a quarter for the other GPU allocations
+    const size_t limit = mappable / 4 * 3;
 
     std::shared_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
     size_t pinned = 0;
@@ -318,7 +344,7 @@ void * ggml_vk_host_malloc(size_t size) {
 
     ggml_vk_instance_init();
 
-    if (ggml_vk_get_device(0)->uma && ggml_vk_host_malloc_exceeds_limit(size)) {
+    if (ggml_vk_get_device(0)->uma && ggml_vk_host_malloc_exceeds_limit(ggml_vk_get_device(0), size)) {
         return nullptr;
     }
 
