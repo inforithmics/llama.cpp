@@ -281,11 +281,11 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
-// size of the system memory the amdgpu kernel driver lets the GPU map (GTT), 0 if unknown
-static size_t ggml_vk_gpu_mappable_memory_size(const vk_device & device) {
+// reads an amdgpu memory counter in bytes from sysfs, false if unknown
+static bool ggml_vk_amdgpu_mem_info(const vk_device & device, const char * name, size_t & value) {
 #ifdef __linux__
     if (device->vendor_id != VK_VENDOR_ID_AMD) {
-        return 0;
+        return false;
     }
 
     bool has_pci_bus_info = false;
@@ -296,7 +296,7 @@ static size_t ggml_vk_gpu_mappable_memory_size(const vk_device & device) {
         }
     }
     if (!has_pci_bus_info) {
-        return 0;
+        return false;
     }
 
     vk::PhysicalDeviceProperties2 props = {};
@@ -304,39 +304,48 @@ static size_t ggml_vk_gpu_mappable_memory_size(const vk_device & device) {
     props.pNext = &pci_bus_info;
     device->physical_device.getProperties2(&props);
 
-    char path[128];
-    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/mem_info_gtt_total",
-        pci_bus_info.pciDomain, pci_bus_info.pciBus, pci_bus_info.pciDevice, (unsigned) (pci_bus_info.pciFunction & 7));
+    char path[160];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/%s",
+        pci_bus_info.pciDomain, pci_bus_info.pciBus, pci_bus_info.pciDevice, (unsigned) (pci_bus_info.pciFunction & 7), name);
 
     FILE * f = fopen(path, "r");
     if (f == nullptr) {
-        return 0;
+        return false;
     }
-    unsigned long long size = 0;
-    const bool ok = fscanf(f, "%llu", &size) == 1;
+    unsigned long long v = 0;
+    const bool ok = fscanf(f, "%llu", &v) == 1;
     fclose(f);
-    return ok ? (size_t) size : 0;
+    value = (size_t) v;
+    return ok;
 #else
     GGML_UNUSED(device);
-    return 0;
+    GGML_UNUSED(name);
+    GGML_UNUSED(value);
+    return false;
 #endif
 }
 
-// pinning more than the GPU can map makes the command submission fail
+// pinning more than the free GTT (system memory the GPU can map) makes the command submission fail
 static bool ggml_vk_host_malloc_exceeds_limit(const vk_device & device, size_t size) {
-    static const size_t mappable = ggml_vk_gpu_mappable_memory_size(device);
-    if (mappable == 0) {
+    // the KV cache and the compute buffers are allocated after the weights
+    const size_t reserve = 1024ull*1024*1024;
+
+    size_t gtt_total = 0;
+    size_t gtt_used  = 0;
+    if (!ggml_vk_amdgpu_mem_info(device, "mem_info_gtt_total", gtt_total) ||
+        !ggml_vk_amdgpu_mem_info(device, "mem_info_gtt_used",  gtt_used)) {
         return false;
     }
-    // keep a quarter for the other GPU allocations
-    const size_t limit = mappable / 4 * 3;
 
-    std::shared_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
-    size_t pinned = 0;
-    for (const auto & entry : vk_instance.host_allocations) {
-        pinned += entry.size;
+    // with several devices the host allocations are imported on first use, they are not in gtt_used yet
+    if (vk_instance.multi_device) {
+        std::shared_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+        for (const auto & entry : vk_instance.host_allocations) {
+            size += entry.size;
+        }
     }
-    return pinned + size > limit;
+
+    return gtt_total < gtt_used + reserve || size > gtt_total - gtt_used - reserve;
 }
 
 void * ggml_vk_host_malloc(size_t size) {
