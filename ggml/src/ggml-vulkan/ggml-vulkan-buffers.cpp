@@ -5,6 +5,13 @@
 #include <mutex>
 #include <shared_mutex>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
     return _aligned_malloc(size, align);
@@ -278,10 +285,42 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
+static size_t ggml_vk_system_memory_size() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? (size_t) status.ullTotalPhys : 0;
+#else
+    const long pages     = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page_size > 0 ? (size_t) pages * (size_t) page_size : 0;
+#endif
+}
+
+// the GPU can map only part of the RAM (half by default), pinning more makes the command submission fail
+static bool ggml_vk_host_malloc_exceeds_limit(size_t size) {
+    const size_t ram = ggml_vk_system_memory_size();
+    if (ram == 0) {
+        return false;
+    }
+    const size_t limit = ram / 8 * 3;
+
+    std::shared_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+    size_t pinned = 0;
+    for (const auto & entry : vk_instance.host_allocations) {
+        pinned += entry.size;
+    }
+    return pinned + size > limit;
+}
+
 void * ggml_vk_host_malloc(size_t size) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
 
     ggml_vk_instance_init();
+
+    if (ggml_vk_get_device(0)->uma && ggml_vk_host_malloc_exceeds_limit(size)) {
+        return nullptr;
+    }
 
     if (vk_instance.multi_device) {
         const size_t align      = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
