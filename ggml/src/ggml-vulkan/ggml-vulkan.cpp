@@ -1422,7 +1422,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
     // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
     if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
-        result.block_rows = std::min(result.block_rows, 8u);
+        uint32_t max_rows = 8;
+#ifdef __ANDROID__
+        // Eight rows can still cause device loss during long prefill on Adreno.
+        if (device->driver_id == vk::DriverId::eQualcommProprietary) {
+            max_rows = 4;
+        }
+#endif
+        result.block_rows = std::min(result.block_rows, max_rows);
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
@@ -1448,6 +1455,16 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 static bool ggml_vk_fa_cm1_intel(const vk_device& device, uint32_t subgroup_size) {
     return subgroup_size == 32 && device->subgroup_size_control && device->subgroup_quad &&
            device->vendor_id == VK_VENDOR_ID_INTEL && device->driver_id == vk::DriverId::eIntelOpenSourceMESA;
+}
+
+// AMD encodes driverVersion as major [31:22], build [21:0], not VK_MAKE_API_VERSION.
+static bool ggml_vk_amd_proprietary_driver_older_than(const vk_device& device, uint32_t build) {
+    if (device->driver_id != vk::DriverId::eAmdProprietary) {
+        return false;
+    }
+    const uint32_t driver_major = device->properties.driverVersion >> 22;
+    const uint32_t driver_build = device->properties.driverVersion & 0x3fffff;
+    return driver_major < 2 || (driver_major == 2 && driver_build < build);
 }
 
 static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip) {
@@ -1484,10 +1501,11 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     }
 
     // Br=32 spills registers, only prefill benefits
-    // AMD proprietary driver crashes compiling the loop-indexed Qreg array
+    // AMD proprietary drivers before 2.0.424 (Adrenalin 26.12.1) crash compiling coopmat constants reused across loops
     // Slower prefill on discrete RDNA3 except for small heads
+    const bool amd_coopmat_const_crash = ggml_vk_amd_proprietary_driver_older_than(device, 424);
     result.q_in_regs = result.block_rows == coopmat_block_rows && device->vendor_id == VK_VENDOR_ID_AMD && n_rows >= 64 &&
-                       device->driver_id != vk::DriverId::eAmdProprietary &&
+                       !amd_coopmat_const_crash &&
                        !(device->architecture == AMD_RDNA3 && !device->uma && hsk > 64);
 
     // Flipped ownership: each subgroup owns 16 Q rows.
@@ -1499,8 +1517,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk % 32 == 0 && hsv % 32 == 0 && hsk <= 128 && hsv <= 128;
     const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA || flip_xe2 ||
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
-         // AMD proprietary driver crashes compiling the flip shader
-         device->driver_id != vk::DriverId::eAmdProprietary);
+         !amd_coopmat_const_crash);
     if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
         (result.subgroup_size == 32 || result.subgroup_size == 64) &&
         hsk % 8 == 0 && hsv % 8 == 0 && hsk <= 256 && hsv <= 256 &&
@@ -2278,14 +2295,8 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
     if (!device->coopmat_support) {
         return false;
     }
-    if (device->driver_id != vk::DriverId::eAmdProprietary) {
-        return true;
-    }
     // AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
-    // AMD encodes driverVersion as major [31:22], build [21:0], not VK_MAKE_API_VERSION.
-    const uint32_t major = device->properties.driverVersion >> 22;
-    const uint32_t build = device->properties.driverVersion & 0x3fffff;
-    return major > 2 || (major == 2 && build >= 416);
+    return !ggml_vk_amd_proprietary_driver_older_than(device, 416);
 }
 
 // Use KHR cooperative matrices on coopmat2 devices too. The coopmat2 shader measured slower overall.
@@ -4959,6 +4970,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_count_experts_bf16, "count_experts_bf16", count_experts_bf16_len, count_experts_bf16_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
+    }
+
+    // the internal ops of the MoE expert cache read their tensors through buffer device addresses
+    // not with llvmpipe: it reads through an address that all the invocations share also where none of them is active,
+    // as in the pass after the last one of a loop, and the address is then not a valid one
+    if (device->shader_int64 && device->buffer_device_address && device->driver_id != vk::DriverId::eMesaLlvmpipe) {
+        ggml_vk_create_pipeline(device, device->pipeline_cache_assign,   "cache_assign",   cache_assign_len,   cache_assign_data,   "main", 1, sizeof(vk_op_cache_lru_push_constants),  {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_book,     "cache_book",     cache_book_len,     cache_book_data,     "main", 1, sizeof(vk_op_cache_lru_push_constants),  {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_v4,  "cache_fill_v4",  cache_fill_v4_len,  cache_fill_v4_data,  "main", 1, sizeof(vk_op_cache_fill_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_u32, "cache_fill_u32", cache_fill_u32_len, cache_fill_u32_data, "main", 1, sizeof(vk_op_cache_fill_push_constants), {1, 1, 1}, {}, 1);
     }
 
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
@@ -16522,10 +16543,23 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         // the written/read lists. Source nodes are only checked against the written list.
         // For all fused ops, check if the destination node or any of the source
         // nodes require synchronization.
+        // A copy of the MoE cache (ggml_internal_cache_fill) writes rows of its second source that only the nodes
+        // which take its result read, and its result is its first source in place. So it is not a write to its
+        // result, and only a node that takes the result of a pending copy (also through views) follows the copies:
+        // the nodes between read the other rows while the rows are copied. A copy only passes its list on.
+        const bool is_cache_fill = ggml_vk_internal_op_is_cache_fill(node);
+
+        // The other internal ops of the cache update tensors of its state that are sources, in place.
+        const uint32_t src_write_mask = ggml_vk_internal_op_src_write_mask(node);
+        for (uint32_t j = 0; j < GGML_MAX_SRC && !need_sync; ++j) {
+            need_sync = (src_write_mask & (1u << j)) &&
+                (ggml_vk_overlaps_unsynced(node->src[j], ctx->unsynced_nodes_read) || ggml_vk_overlaps_unsynced(node->src[j], ctx->unsynced_nodes_written));
+        }
+
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // If the node actually writes to memory, then check if it needs to sync
-            if (ctx->fused_ops_write_mask & (1 << i)) {
+            if ((ctx->fused_ops_write_mask & (1 << i)) && !is_cache_fill) {
                 if (ggml_vk_overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || ggml_vk_overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
                     need_sync = true;
                     break;
@@ -16542,6 +16576,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     need_sync = true;
                     break;
                 }
+                const auto & fills = ctx->unsynced_cache_fills;
+                if (!is_cache_fill && std::find(fills.begin(), fills.end(), ggml_vk_data_source(cur_node->src[j])) != fills.end()) {
+                    need_sync = true;
+                    break;
+                }
             }
         }
 
@@ -16552,6 +16591,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ctx->unsynced_nodes_written.clear();
             ctx->unsynced_nodes_written_expensive.clear();
             ctx->unsynced_nodes_read.clear();
+            ctx->unsynced_cache_fills.clear();
             ggml_vk_sync_buffers(ctx, compute_ctx);
 
             if (vk_perf_logger_enabled && vk_perf_logger_concurrent) {
@@ -16560,12 +16600,19 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             }
         }
+        for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
+            if (src_write_mask & (1u << j)) {
+                ctx->unsynced_nodes_written.push_back(node->src[j]);
+            }
+        }
         // Add all fused nodes to the unsynchronized lists.
         const bool expensive = ggml_vk_get_node_flops(node) > 0;
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
-            if (ctx->fused_ops_write_mask & (1 << i)) {
+            if (is_cache_fill) {
+                ctx->unsynced_cache_fills.push_back(cur_node);
+            } else if (ctx->fused_ops_write_mask & (1 << i)) {
                 ctx->unsynced_nodes_written.push_back(cur_node);
                 if (expensive) {
                     ctx->unsynced_nodes_written_expensive.push_back(cur_node);
@@ -17001,8 +17048,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
-        GGML_ASSERT(ggml_vk_is_top_k_rows(node));
-        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        if (ggml_vk_is_top_k_rows(node)) {
+            ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        } else {
+            ggml_vk_op_internal(ctx, compute_ctx, node);
+        }
 
         break;
 
@@ -17155,6 +17205,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->unsynced_nodes_written.clear();
     ctx->unsynced_nodes_written_expensive.clear();
     ctx->unsynced_nodes_read.clear();
+    ctx->unsynced_cache_fills.clear();
     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
 
     ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
@@ -20205,14 +20256,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
 
-    const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
+    const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D ||
+                           (op->op == GGML_OP_CUSTOM && !ggml_vk_is_top_k_rows(op))) &&
                           device->shader_int64 && device->buffer_device_address;
 
     auto const & tensor_size_supported = [&](size_t tensor_size) {
         if (tensor_size > device->max_buffer_size) {
             return false;
         }
-        // For im2col shaders using BDA, maxStorageBufferRange limit doesn't apply.
+        // For im2col and internal op shaders using BDA, maxStorageBufferRange limit doesn't apply.
         // If shader64BitIndexing is enabled, maxStorageBufferRange limit doesn't apply.
         if (!uses_bda && !device->shader_64b_indexing) {
             if (tensor_size > device->properties.limits.maxStorageBufferRange) {
@@ -20830,9 +20882,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
-                // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
-                // list size.
-                if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
+                if (!ggml_vk_is_top_k_rows(op)) {
+                    return ggml_vk_internal_op_supported(device, op);
+                }
+                // The builder of ggml_internal_top_k_rows checks the types, n_group and the grouped list size.
+                if (device->pipeline_top_k_rows[0] == nullptr) {
                     return false;
                 }
                 const ggml_tensor * top_k = op->src[0];
@@ -21561,7 +21615,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
             " (" << node->src[0]->ne[0] << "," << node->src[0]->ne[1] << "," << node->src[0]->ne[2] << "," << node->src[0]->ne[3] << ")";
         return name.str();
     }
-    return fusion_str + ggml_op_name(node->op);
+    return fusion_str + (node->op == GGML_OP_CUSTOM ? ggml_op_desc(node) : ggml_op_name(node->op));
 }
 
 ggml_backend_vk_buffer_context::~ggml_backend_vk_buffer_context() {
